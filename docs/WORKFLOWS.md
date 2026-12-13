@@ -295,10 +295,11 @@ sẽ không được nạp.
 | `php-package-build.yml` | branch, version, notes | — |
 | `php-package-test.yml` | branch, version, notes | — |
 
-**26 input được khai báo, chỉ 4 được dùng.** Ba input `branch`, `version`,
-`notes` xuất hiện ở cả 8 file và **không file nào dùng**. Chúng được giữ để
-consumer hiện tại không phải sửa, nhưng là nợ kỹ thuật: người viết mới sẽ
-tưởng chúng có tác dụng.
+**30 input được khai báo, chỉ 5 được dùng.** Ba input `branch`, `version`,
+`notes` xuất hiện ở cả 8 file và **không file nào dùng** (24 khai báo chết);
+thêm `message` khai báo ở `debian-package-build.yml` cũng không dùng. Nghĩa là
+**25/30 input là nợ kỹ thuật**. Chúng được giữ để consumer hiện tại không phải
+sửa, nhưng người viết mới sẽ tưởng chúng có tác dụng.
 
 ---
 
