@@ -288,6 +288,7 @@ jobs:
           merge-multiple: false
 
       - name: Add .deb files to APT repository
+        id: include
         shell: bash
         run: |
           set -euo pipefail
@@ -307,6 +308,7 @@ jobs:
           found=0
           skipped=0
           failed=0
+          included=0
           for dir in incoming/deb-*; do
             codename="${dir##*-}"
             for deb in "$dir"/*.deb; do
@@ -324,14 +326,16 @@ jobs:
 
               echo "=== includedeb $codename <- $(basename "$deb") ==="
               dpkg-deb -I "$deb" | head -5
-              if ! reprepro -V includedeb "$codename" "$deb"; then
+              if reprepro -V includedeb "$codename" "$deb"; then
+                included=$((included + 1))
+              else
                 echo "::error::includedeb thất bại: $pkg $ver cho $codename"
                 failed=$((failed + 1))
               fi
             done
           done
 
-          echo "Tổng: $found file, bỏ qua $skipped, lỗi $failed."
+          echo "Tổng: $found file, thêm $included, bỏ qua $skipped, lỗi $failed."
           if [[ "$found" -eq 0 ]]; then
             echo "::error::Không tìm thấy .deb nào để publish."
             exit 1
@@ -339,8 +343,24 @@ jobs:
           if [[ "$failed" -gt 0 ]]; then
             exit 1
           fi
+          # Nếu không thêm được bản nào mới thì DỪNG tại đây, không chạy
+          # `reprepro update` (tầng Microsoft) và không commit.
+          #
+          # Lý do: `reprepro update` luôn làm đổi db/ (references, lastseen),
+          # nên job nào cũng sinh ra một commit rỗng nghĩa. Nhiều job như vậy
+          # chỉ tạo thêm commit "Auto-commit ..." không mang package nào, và
+          # mỗi lần push tranh nhau càng dễ dẫn tới rebase conflict trên file
+          # nhị phân. Đã thấy đúng chuyện này trên run 49979390712: 9/9 file
+          # bị bỏ qua nhưng job vẫn commit rồi rebase conflict.
+          if [[ "$included" -eq 0 ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Không có bản mới nào được thêm — bỏ qua bước Microsoft update và commit."
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Pull Microsoft packages
+        if: steps.include.outputs.changed == 'true'
         run: |
           gpg --import keyrings/microsoft.asc || true
           gpg --import keyrings/microsoft-2025.asc || true
@@ -349,6 +369,7 @@ jobs:
           reprepro deleteunreferenced
 
       - name: Commit and push (retry, fail loudly)
+        if: steps.include.outputs.changed == 'true'
         shell: bash
         env:
           GIT_COMMITTER_MESSAGE: ${{ inputs.message }}
