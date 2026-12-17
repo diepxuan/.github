@@ -239,6 +239,19 @@ jobs:
     # vẫn phải publish. Không có always() thì một distro hỏng chặn toàn bộ,
     # và job publish bị skipped — mất hết công build của 7 distro còn lại.
     if: always()
+    # SERIALIZE TOÀN CỤC, không chỉ trong một lần gọi workflow.
+    #
+    # `diepxuan/ppa` gọi workflow này MỘT LẦN CHO MỖI MODULE, nên khi bỏ
+    # max-parallel ở tầng module sẽ có 7 job publish chạy đồng thời — mỗi job
+    # cho một module — và chúng vẫn tranh nhau ghi db/packages.db.
+    #
+    # `concurrency` với group cố định (không có biến) bắt mọi job publish
+    # trong cùng repository xếp hàng, kể cả khi chúng đến từ nhiều lần gọi
+    # workflow khác nhau. cancel-in-progress: false để job đang chờ KHÔNG bị
+    # huỷ — ta cần nó chạy, chỉ là chạy lần lượt.
+    concurrency:
+      group: ppa-publish-${{ github.repository }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -344,7 +357,10 @@ jobs:
           git config user.name "diepxuan"
           git config user.email "ductn@diepxuan.com"
 
-          git add db/ conf/ pool/ dists/ lists/
+          # `-A` chứ KHÔNG liệt kê từng thư mục: reprepro còn sửa những chỗ
+          # như `dists/<codename>/InRelease` khi export, và bỏ sót chúng làm
+          # `git rebase` sau đó chết với "You have unstaged changes".
+          git add -A
           if git diff --cached --quiet; then
             echo "Không có thay đổi để commit."
             exit 0
@@ -353,14 +369,20 @@ jobs:
 
           # Retry có kiểm soát. Khác bản cũ: KHÔNG có `|| true` ở cuối, nên
           # push thất bại sẽ làm job đỏ thay vì im lặng mất package.
-          for attempt in 1 2 3 4 5; do
+          for attempt in 1 2 3 4 5 6; do
             echo "--- push attempt $attempt ---"
             if git push; then
               echo "Push thành công."
               exit 0
             fi
-            echo "Push bị từ chối; thử rebase lên remote."
+
+            echo "Push bị từ chối; đồng bộ với remote rồi thử lại."
             git fetch origin main
+
+            # Dọn mọi thay đổi chưa stage trước khi rebase — nếu không rebase
+            # từ chối chạy. Chúng vô nghĩa ở đây vì commit đã tạo xong.
+            git reset --hard HEAD
+
             if ! git rebase origin/main; then
               echo "::error::Rebase conflict — không tự giải quyết vì db/ là file nhị phân."
               git rebase --abort || true
