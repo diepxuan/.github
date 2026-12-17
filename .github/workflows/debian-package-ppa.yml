@@ -234,6 +234,11 @@ jobs:
   # ───────────────────────────────────────────────────────────────────────────
   publish:
     needs: package-build
+    # `always()` là bắt buộc: các distro EOL (buster, bullseye, oracular) có
+    # thể fail vì archive không còn dữ liệu, nhưng những distro build được
+    # vẫn phải publish. Không có always() thì một distro hỏng chặn toàn bộ,
+    # và job publish bị skipped — mất hết công build của 7 distro còn lại.
+    if: always()
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -257,7 +262,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends reprepro gnupg
 
+      # Nếu mọi distro đều fail thì không có artifact nào. download-artifact
+      # mặc định sẽ làm đỏ job; đặt continue-on-error để bước includedeb bên
+      # dưới tự quyết định (nó báo lỗi rõ khi không có .deb).
       - name: Download all built .deb
+        id: download
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           pattern: deb-${{ inputs.module }}-*
