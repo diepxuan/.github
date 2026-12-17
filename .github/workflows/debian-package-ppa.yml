@@ -98,7 +98,10 @@ jobs:
     permissions:
       contents: write
     strategy:
-      max-parallel: 1
+      # Không giới hạn song song. Build hoàn toàn độc lập (mỗi job một distro,
+      # một thư mục riêng), và bước ghi db/ đã được tách sang job `publish`
+      # nên không còn tranh chấp. Trước đây max-parallel: 1 khiến 10 distro
+      # chạy lần lượt chỉ để tránh hai job cùng ghi db/packages.db.
       fail-fast: false
       matrix:
         # packagename: ${{ fromJSON(needs.package-load.outputs.packages) }}
@@ -205,43 +208,127 @@ jobs:
           sudo apt-get build-dep -y -- . || true
           sudo apt install -y reprepro gnupg
 
+      # Build job KHÔNG ghi db/. Nó chỉ đẩy .deb ra artifact để job `publish`
+      # (duy nhất) thu gom. Nhờ vậy 10 distro chạy song song an toàn.
+      - name: Upload built .deb as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.packagename }}-${{ matrix.codename }}
+          path: src/diepxuan/${{ matrix.packagename }}/dists/*.deb
+          if-no-files-found: error
+          retention-days: 1
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # Job DUY NHẤT ghi vào db/, dists/, pool/, lists/.
+  #
+  # Vì sao phải tách: db/packages.db là MỘT file Berkeley DB nhị phân dùng
+  # chung cho cả 10 codename. Nếu mỗi job distro tự `reprepro includedeb`
+  # rồi commit, hai job bất kỳ sẽ cùng sửa một file nhị phân. Khi job sau bị
+  # từ chối push, fallback cũ là `git pull --rebase` — rebase trên file nhị
+  # phân LUÔN conflict, và `git push || true` nuốt lỗi, nên package mất mà
+  # job vẫn báo xanh.
+  #
+  # Nay: build chạy song song và chỉ upload artifact; job này (single) tải
+  # hết artifact rồi includedeb tuần tự, một lần commit, push có retry và
+  # FAIL RÕ nếu không đẩy được.
+  # ───────────────────────────────────────────────────────────────────────────
+  publish:
+    needs: package-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Setup GPG
+        uses: diepxuan/.github/.github/actions/gpg-setup@main
+        with:
+          gpg_key: ${{ secrets.GPG_KEY }}
+          gpg_key_id: ${{ secrets.GPG_KEY_ID }}
+          committer_email: ${{ secrets.GIT_COMMITTER_EMAIL }}
+          committer_name: ${{ github.repository_owner }}
+
+      - name: Install reprepro
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends reprepro gnupg
+
+      - name: Download all built .deb
+        uses: actions/download-artifact@v4
+        with:
+          pattern: deb-${{ inputs.module }}-*
+          path: incoming
+          merge-multiple: false
+
       - name: Add .deb files to APT repository
         shell: bash
         run: |
-          git status
-          git stash
-          git pull --rebase
-          git stash pop
-          reprepro clearvanished
-          while read -r file; do
-            dpkg-deb -I "src/diepxuan/${{ matrix.packagename }}/dists/$file"
-            reprepro -V includedeb ${{ matrix.codename }} "src/diepxuan/${{ matrix.packagename }}/dists/$file" || true
-          done < <(ls src/diepxuan/${{ matrix.packagename }}/dists/ | grep -E '.*(.deb)$')
+          set -euo pipefail
+          # Artifact giữ cấu trúc: incoming/deb-<module>-<codename>/<file>.deb
+          # Codename nằm trong tên artifact, nên đọc trực tiếp từ đó thay vì
+          # dò lại matrix.
+          shopt -s nullglob
+          found=0
+          for dir in incoming/deb-*; do
+            codename="${dir##*-}"
+            for deb in "$dir"/*.deb; do
+              found=$((found + 1))
+              echo "=== includedeb $codename <- $deb ==="
+              dpkg-deb -I "$deb" | head -5
+              reprepro -V includedeb "$codename" "$deb"
+            done
+          done
+          if [[ "$found" -eq 0 ]]; then
+            echo "::error::No .deb artifact found to publish."
+            exit 1
+          fi
+          echo "Đã includedeb $found file."
 
       - name: Pull Microsoft packages
         run: |
-          gpg --import keyrings/microsoft.asc
-          gpg --import keyrings/microsoft-2025.asc
-          # rm -f lists/*
+          gpg --import keyrings/microsoft.asc || true
+          gpg --import keyrings/microsoft-2025.asc || true
           reprepro --ignore=forbiddenchar --noskipold update || true
           reprepro clearvanished
           reprepro deleteunreferenced
 
-      - name: Push changes to GitHub
+      - name: Commit and push (retry, fail loudly)
+        shell: bash
+        env:
+          GIT_COMMITTER_MESSAGE: ${{ inputs.message }}
         run: |
-          # rm -rf src/diepxuan/*/debian/*-stamp
-          # git checkout -- src/diepxuan/*/
-          # if [ -n "$(git status --porcelain=v1 2>/dev/null)" ]; then
-          git add db/
-          git add conf/
-          git add pool/
-          git add dists/
-          git add lists/
-          git commit -m "${GIT_COMMITTER_MESSAGE:-'Auto-commit add .deb files to APT repository'}" || true
-          if ! git push; then
-            git stash
-            git pull --rebase
-            git stash pop
-            git push || true
+          set -euo pipefail
+          git config user.name "diepxuan"
+          git config user.email "ductn@diepxuan.com"
+
+          git add db/ conf/ pool/ dists/ lists/
+          if git diff --cached --quiet; then
+            echo "Không có thay đổi để commit."
+            exit 0
           fi
-          # fi
+          git commit -m "${GIT_COMMITTER_MESSAGE:-'Auto-commit add .deb files to APT repository'}"
+
+          # Retry có kiểm soát. Khác bản cũ: KHÔNG có `|| true` ở cuối, nên
+          # push thất bại sẽ làm job đỏ thay vì im lặng mất package.
+          for attempt in 1 2 3 4 5; do
+            echo "--- push attempt $attempt ---"
+            if git push; then
+              echo "Push thành công."
+              exit 0
+            fi
+            echo "Push bị từ chối; thử rebase lên remote."
+            git fetch origin main
+            if ! git rebase origin/main; then
+              echo "::error::Rebase conflict — không tự giải quyết vì db/ là file nhị phân."
+              git rebase --abort || true
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+
+          echo "::error::Push thất bại sau 5 lần thử."
+          exit 1
