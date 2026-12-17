@@ -272,7 +272,18 @@ jobs:
 
       - name: Install reprepro
         run: |
-          sudo apt-get update -qq
+          # `apt-get update` trên runner 26.04 fail vì image có sẵn repo
+          # Microsoft cho distro đó mà Microsoft không phát hành:
+          #   E: Failed to fetch https://packages.microsoft.com/ubuntu/26.04/
+          #      prod/dists/resolute/InRelease  403  Forbidden
+          #   E: The repository '... resolute InRelease' is no longer signed.
+          #   ##[error]Process completed with exit code 100.
+          # Job này chỉ cần reprepro + gnupg từ Ubuntu archive, nên bỏ hẳn repo
+          # Microsoft trước khi update. Bước "Pull Microsoft packages" bên dưới
+          # dùng reprepro với keyring, không dùng apt.
+          sudo rm -f /etc/apt/sources.list.d/microsoft* \
+                     /etc/apt/sources.list.d/*microsoft* 2>/dev/null || true
+          sudo apt-get update -qq || sudo apt-get update
           sudo apt-get install -y --no-install-recommends reprepro gnupg
 
       # Nếu mọi distro đều fail thì không có artifact nào. download-artifact
