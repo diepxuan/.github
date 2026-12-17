@@ -324,6 +324,26 @@ jobs:
                 continue
               fi
 
+              # File pool cùng tên đã tồn tại với nội dung khác?
+              #
+              # Xảy ra khi package đã đổi sang version theo codename
+              # (5.7.0+ubuntu~22.04) nhưng artifact build ra vẫn là version
+              # cũ cố định (1:1.0.0+ppa~1) — đúng trường hợp ductn-ll. reprepro
+              # từ chối vì đường dẫn pool trùng tên mà byte khác:
+              #   size expected: 1456, got: 1300
+              # Bỏ qua được vì bản đúng đã có trong index.
+              # Không suy đoán đường dẫn pool: cùng một package có thể nằm ở
+              # hai thư mục khác nhau. Ví dụ ductn-ll xuất hiện cả ở
+              #   pool/main/d/ductn-ll/        (bản 1:1.0.0+ppa~1 cũ)
+              #   pool/main/d/diepxuan/        (bản 5.7.0+ubuntu~.. mới)
+              # vì đường dẫn pool theo Source package, không theo tên binary.
+              # Dùng find theo đúng tên file.
+              if find pool -type f -name "$(basename "$deb")" -print -quit | grep -q .; then
+                echo "Bỏ qua: pool đã có $(basename "$deb") với nội dung khác, $codename giữ bản hiện tại."
+                skipped=$((skipped + 1))
+                continue
+              fi
+
               echo "=== includedeb $codename <- $(basename "$deb") ==="
               dpkg-deb -I "$deb" | head -5
               if reprepro -V includedeb "$codename" "$deb"; then
