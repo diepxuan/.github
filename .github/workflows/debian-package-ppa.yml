@@ -278,25 +278,54 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Artifact giữ cấu trúc: incoming/deb-<module>-<codename>/<file>.deb
-          # Codename nằm trong tên artifact, nên đọc trực tiếp từ đó thay vì
-          # dò lại matrix.
           shopt -s nullglob
+
+          # Mỗi artifact là một codename: incoming/deb-<module>-<codename>/
+          # Codename đọc từ tên artifact, nên không cần dò lại matrix.
+          #
+          # Vì sao phải bỏ qua "đã có cùng version": `workflow_dispatch` build
+          # toàn bộ package, kể cả những package không đổi. Rebuild sinh .deb
+          # mới (timestamp khác) nhưng cùng version, nên reprepro báo:
+          #   ERROR: '...' cannot be included as 'pool/...'
+          #   size expected: 1660, got: 1662
+          # Đó có phải lỗi? Không. Nhưng nếu để `set -e` chết ở file đầu tiên
+          # thì 9 distro còn lại không được publish. Vì vậy: version đã có thì
+          # bỏ qua (kèm ghi chú), lỗi thật mới dừng.
           found=0
+          skipped=0
+          failed=0
           for dir in incoming/deb-*; do
             codename="${dir##*-}"
             for deb in "$dir"/*.deb; do
               found=$((found + 1))
-              echo "=== includedeb $codename <- $deb ==="
+              pkg=$(dpkg-deb -f "$deb" Package)
+              ver=$(dpkg-deb -f "$deb" Version)
+
+              # Đã có đúng (package, version) trong codename này?
+              if reprepro -b . ls "$pkg" 2>/dev/null |
+                   awk -v v="$ver" -v c="$codename" '$3==v && $5==c {found=1} END{exit !found}'; then
+                echo "Bỏ qua: $pkg $ver đã có trong $codename."
+                skipped=$((skipped + 1))
+                continue
+              fi
+
+              echo "=== includedeb $codename <- $(basename "$deb") ==="
               dpkg-deb -I "$deb" | head -5
-              reprepro -V includedeb "$codename" "$deb"
+              if ! reprepro -V includedeb "$codename" "$deb"; then
+                echo "::error::includedeb thất bại: $pkg $ver cho $codename"
+                failed=$((failed + 1))
+              fi
             done
           done
+
+          echo "Tổng: $found file, bỏ qua $skipped, lỗi $failed."
           if [[ "$found" -eq 0 ]]; then
-            echo "::error::No .deb artifact found to publish."
+            echo "::error::Không tìm thấy .deb nào để publish."
             exit 1
           fi
-          echo "Đã includedeb $found file."
+          if [[ "$failed" -gt 0 ]]; then
+            exit 1
+          fi
 
       - name: Pull Microsoft packages
         run: |
