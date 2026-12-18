@@ -474,6 +474,14 @@ jobs:
             # `-A` chứ KHÔNG liệt kê từng thư mục: reprepro còn sửa những chỗ
             # như `dists/<codename>/InRelease` khi export.
             git add -A
+
+            # KHÔNG commit key.gpg: action gpg-setup xuất lại key mỗi lần chạy,
+            # và nếu binding signature của secret key đổi thì key công khai
+            # cũng đổi theo — rồi InRelease ký trước mốc đó bị sqv (Debian 13)
+            # từ chối ("No binding signature at time ..."). Key công khai phải
+            # là artifact cố định, chỉ đổi khi có chủ đích (workflow gpgsetup).
+            git reset -q -- key.gpg keyrings/diepxuan.gpg 2>/dev/null || true
+
             if git diff --cached --quiet; then
               echo "Không có thay đổi để commit."
               exit 0
