@@ -24,19 +24,46 @@ runs:
     - name: GPG expire
       shell: bash
       run: |
-        gpg --batch --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF
+        # `expire 0 / save` trong gpg KHÔNG phải no-op: nó KÝ LẠI binding
+        # (uid self-signature sigclass 0x13 và subkey binding 0x18) với thời
+        # gian HIỆN TẠI. Action này chạy ở mọi job build/publish, sau đó
+        # `gpg --export > key.gpg` + `git add -A` khiến key công khai đổi
+        # binding MỖI LẦN CI.
+        #
+        # Hậu quả: key.gpg mới có binding mới hơn InRelease đã publish trước
+        # đó. APT trên Debian 13 dùng sqv (Sequoia) thay gpgv, và sqv đòi
+        # binding phải có hiệu lực TẠI thời điểm chữ ký InRelease:
+        #   Signing key on C8BD5D6C... is not bound:
+        #     No binding signature at time 2026-12-14T03:19:15Z
+        # với client còn giữ InRelease cũ (cache Cloudflare max-age=600, hoặc
+        # cache apt trên máy). Đo 2026-12-18: binding churn qua 8 commit
+        # (2025-03-31 -> 2026-12-17 -> 2026-12-18).
+        #
+        # Cách sửa: ký lại `expire` ở CHÍNH thời điểm binding hiện có (lấy từ
+        # uid record của secret key) thay vì thời gian hiện tại. Kết quả export
+        # byte-identical qua mọi lần CI, nên key.gpg không còn đổi binding.
+        # Đã kiểm chứng: gpg --batch --faked-system-time "<ts>!" --edit-key ...
+        # cho ra đúng binding cũ (>1 lần chạy giống nhau từng byte).
+        binding_ts=$(gpg --with-colons --list-secret-keys "$GPG_KEY_ID" 2>/dev/null |
+          awk -F: '/^uid/ && $6 ~ /^[0-9]+$/ { print $6; exit }')
+
+        if [ -n "$binding_ts" ]; then
+          echo "Ký lại expire tại binding hiện có: $binding_ts"
+          gpg --batch --faked-system-time "${binding_ts}!" --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF
         key 1
         expire
         0
         save
         EOF
-        
-        gpg --batch --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF
+          gpg --batch --faked-system-time "${binding_ts}!" --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF
         expire
         0
         save
         EOF
-        
+        else
+          echo "Không đọc được binding timestamp của $GPG_KEY_ID — bỏ qua expire."
+        fi
+
         gpg --batch --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF
         trust
         5
