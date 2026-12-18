@@ -88,8 +88,9 @@ jobs:
           # làm `git pull --rebase` rồi `git push || true` — rebase có thể
           # conflict, và `|| true` nuốt lỗi, nên con trỏ submodule lặng lẽ
           # không được cập nhật. Thà đỏ để thấy.
-          for attempt in 1 2 3 4 5 6; do
-            echo "--- submodule update attempt $attempt ---"
+          max_attempts=10
+          for attempt in $(seq 1 $max_attempts); do
+            echo "--- submodule update attempt $attempt/$max_attempts ---"
             git fetch origin main
             git checkout -f -B main origin/main
             git submodule update --init --remote "$SUBMODULE_PATH"
@@ -111,8 +112,8 @@ jobs:
               exit 0
             fi
             echo "Push bị từ chối; lần sau làm lại từ main mới nhất."
-            sleep $((attempt * 5))
+            sleep $((attempt * 5 + RANDOM % 10))
           done
 
-          echo "::error::Push thất bại sau 6 lần thử."
+          echo "::error::Push thất bại sau $max_attempts lần thử."
           exit 1

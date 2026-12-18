@@ -240,18 +240,29 @@ jobs:
     # và job publish bị skipped — mất hết công build của 7 distro còn lại.
     # PR chỉ build để kiểm; publish ghi vào main nên không được chạy trên PR.
     if: always() && github.event_name != 'pull_request'
-    # SERIALIZE TOÀN CỤC, không chỉ trong một lần gọi workflow.
+    # Group RIÊNG cho từng module.
     #
-    # `diepxuan/ppa` gọi workflow này MỘT LẦN CHO MỖI MODULE, nên khi bỏ
-    # max-parallel ở tầng module sẽ có 7 job publish chạy đồng thời — mỗi job
-    # cho một module — và chúng vẫn tranh nhau ghi db/packages.db.
+    # `diepxuan/ppa` gọi workflow này một lần cho mỗi module, nên có 7 job
+    # publish cùng lúc — mỗi job một module — và chúng đều ghi
+    # `db/packages.db` (một file nhị phân chung).
     #
-    # `concurrency` với group cố định (không có biến) bắt mọi job publish
-    # trong cùng repository xếp hàng, kể cả khi chúng đến từ nhiều lần gọi
-    # workflow khác nhau. cancel-in-progress: false để job đang chờ KHÔNG bị
-    # huỷ — ta cần nó chạy, chỉ là chạy lần lượt.
+    # Bản trước dùng MỘT group cố định `ppa-publish-<repo>` để serialize.
+    # Sai, vì GitHub chỉ giữ MỘT job running + MỘT job pending mỗi group:
+    #   "Any previously pending job or workflow in the concurrency group will
+    #    be canceled."
+    # (kể cả khi cancel-in-progress: false). Với 7 job vào cùng group, job
+    # thứ 3 trở đi cancel các job đang pending trước nó — đo run 50315444159:
+    # publish của archive-keyring, php-pdo_sqlsrv, ductn-m2, management đều
+    # `cancelled` (started 14:32-14:35), chỉ ductn-lar / php-sqlsrv /
+    # php-runkit7 chạy xong. Job cancelled KHÔNG tự thử lại => mất package.
+    #
+    # Vì vậy: group theo module, để các module không cancel lẫn nhau. Việc
+    # tranh chấp ghi db/ được xử lý ở tầng thấp hơn: publish tự checkout lại
+    # `main` mới nhất, chạy lại `reprepro` (idempotent: bản đã có thì bỏ qua)
+    # rồi push, thử tối đa 6 lần — hai module đẩy cùng lúc thì một cái bị từ
+    # chối, lần sau nó lấy main mới (đã có bản kia) và thêm đúng phần của mình.
     concurrency:
-      group: ppa-publish-${{ github.repository }}
+      group: ppa-publish-${{ github.repository }}-${{ inputs.module }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
@@ -408,8 +419,13 @@ jobs:
             return 0
           }
 
-          for attempt in 1 2 3 4 5 6; do
-            echo "--- publish attempt $attempt ---"
+          # 7 module publish chạy song song, tất cả đẩy vào CÙNG một git ref.
+          # Mỗi lần một module push thành công thì 6 module còn lại sẽ bị từ
+          # chối ở lần thử của chúng, nên cần đủ số lần thử + jitter để chúng
+          # không dồn vào cùng một thời điểm.
+          max_attempts=10
+          for attempt in $(seq 1 $max_attempts); do
+            echo "--- publish attempt $attempt/$max_attempts ---"
 
             # `incoming/` LÀ THƯ MỤC ĐƯỢC GIT THEO DÕI (138 file trong main), nên
             # `git checkout -f` sẽ trả các .deb trùng tên về bản cũ và ta mất
@@ -471,8 +487,9 @@ jobs:
               exit 0
             fi
             echo "Push bị từ chối; lần sau sẽ làm lại từ main mới nhất."
-            sleep $((attempt * 5))
+            # Jitter theo PID: tránh 6 module ngủ cùng nhịp rồi cùng đẩy.
+            sleep $((attempt * 5 + RANDOM % 10))
           done
 
-          echo "::error::Push thất bại sau 6 lần thử."
+          echo "::error::Push thất bại sau $max_attempts lần thử."
           exit 1
