@@ -39,29 +39,37 @@ runs:
         # cache apt trên máy). Đo 2026-12-18: binding churn qua 8 commit
         # (2025-03-31 -> 2026-12-17 -> 2026-12-18).
         #
-        # Cách sửa: ký lại `expire` ở CHÍNH thời điểm binding hiện có (lấy từ
-        # uid record của secret key) thay vì thời gian hiện tại. Kết quả export
-        # byte-identical qua mọi lần CI, nên key.gpg không còn đổi binding.
-        # Đã kiểm chứng: gpg --batch --faked-system-time "<ts>!" --edit-key ...
-        # cho ra đúng binding cũ (>1 lần chạy giống nhau từng byte).
-        binding_ts=$(gpg --with-colons --list-secret-keys "$GPG_KEY_ID" 2>/dev/null |
-          awk -F: '/^uid/ && $6 ~ /^[0-9]+$/ { print $6; exit }')
+        # Lấy mốc ký lại: không sớm hơn binding uid hiện có (nếu không sẽ
+        # backdate — gpg từ chối) và phải > thời điểm tạo primary/subkey
+        # (bằng đúng thời điểm tạo thì gpg báo `make_keysig_packet failed:
+        # Time conflict`, đã gặp thật ở job archive-keyring run 50374299576).
+        # Nhờ vậy mốc này là sớm nhất có thể, nên key verify được cả
+        # InRelease cũ lẫn mới, và giống nhau qua mọi lần CI.
+        target_ts=$(gpg --with-colons --list-secret-keys "$GPG_KEY_ID" 2>/dev/null |
+          awk -F: '
+            $1 == "sec" || $1 == "ssb" { if ($6 + 1 > t) t = $6 + 1 }
+            $1 == "uid" { if ($6 > t) t = $6 }
+            END { print t }
+          ')
 
-        if [ -n "$binding_ts" ]; then
-          echo "Ký lại expire tại binding hiện có: $binding_ts"
-          gpg --batch --faked-system-time "${binding_ts}!" --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF
+        if [ -n "$target_ts" ]; then
+          echo "Ký lại expire tại mốc ổn định: $target_ts"
+
+          # Subkey + primary. `|| true` để lỗi rỗng (vd key không cần ghm thêm)
+          # không làm chết cả job; key vẫn còn nguyên để ký package.
+          gpg --batch --faked-system-time "${target_ts}!" --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF || true
         key 1
         expire
         0
         save
         EOF
-          gpg --batch --faked-system-time "${binding_ts}!" --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF
+          gpg --batch --faked-system-time "${target_ts}!" --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF || true
         expire
         0
         save
         EOF
         else
-          echo "Không đọc được binding timestamp của $GPG_KEY_ID — bỏ qua expire."
+          echo "Không đọc được mốc ký lại của $GPG_KEY_ID — bỏ qua expire."
         fi
 
         gpg --batch --command-fd 0 --edit-key "$GPG_KEY_ID" <<EOF
