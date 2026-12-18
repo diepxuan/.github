@@ -238,7 +238,8 @@ jobs:
     # thể fail vì archive không còn dữ liệu, nhưng những distro build được
     # vẫn phải publish. Không có always() thì một distro hỏng chặn toàn bộ,
     # và job publish bị skipped — mất hết công build của 7 distro còn lại.
-    if: always()
+    # PR chỉ build để kiểm; publish ghi vào main nên không được chạy trên PR.
+    if: always() && github.event_name != 'pull_request'
     # SERIALIZE TOÀN CỤC, không chỉ trong một lần gọi workflow.
     #
     # `diepxuan/ppa` gọi workflow này MỘT LẦN CHO MỖI MODULE, nên khi bỏ
@@ -298,150 +299,180 @@ jobs:
           path: incoming
           merge-multiple: false
 
-      - name: Add .deb files to APT repository
-        id: include
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-
-          # Mỗi artifact là một codename: incoming/deb-<module>-<codename>/
-          # Codename đọc từ tên artifact, nên không cần dò lại matrix.
-          #
-          # Vì sao phải bỏ qua "đã có cùng version": `workflow_dispatch` build
-          # toàn bộ package, kể cả những package không đổi. Rebuild sinh .deb
-          # mới (timestamp khác) nhưng cùng version, nên reprepro báo:
-          #   ERROR: '...' cannot be included as 'pool/...'
-          #   size expected: 1660, got: 1662
-          # Đó có phải lỗi? Không. Nhưng nếu để `set -e` chết ở file đầu tiên
-          # thì 9 distro còn lại không được publish. Vì vậy: version đã có thì
-          # bỏ qua (kèm ghi chú), lỗi thật mới dừng.
-          found=0
-          skipped=0
-          failed=0
-          included=0
-          for dir in incoming/deb-*; do
-            codename="${dir##*-}"
-            for deb in "$dir"/*.deb; do
-              found=$((found + 1))
-              pkg=$(dpkg-deb -f "$deb" Package)
-              ver=$(dpkg-deb -f "$deb" Version)
-
-              # Đã có đúng (package, version) trong codename này?
-              if reprepro -b . ls "$pkg" 2>/dev/null |
-                   awk -v v="$ver" -v c="$codename" '$3==v && $5==c {found=1} END{exit !found}'; then
-                echo "Bỏ qua: $pkg $ver đã có trong $codename."
-                skipped=$((skipped + 1))
-                continue
-              fi
-
-              # File pool cùng tên đã tồn tại với nội dung khác?
-              #
-              # Xảy ra khi package đã đổi sang version theo codename
-              # (5.7.0+ubuntu~22.04) nhưng artifact build ra vẫn là version
-              # cũ cố định (1:1.0.0+ppa~1) — đúng trường hợp ductn-ll. reprepro
-              # từ chối vì đường dẫn pool trùng tên mà byte khác:
-              #   size expected: 1456, got: 1300
-              # Bỏ qua được vì bản đúng đã có trong index.
-              # Không suy đoán đường dẫn pool: cùng một package có thể nằm ở
-              # hai thư mục khác nhau. Ví dụ ductn-ll xuất hiện cả ở
-              #   pool/main/d/ductn-ll/        (bản 1:1.0.0+ppa~1 cũ)
-              #   pool/main/d/diepxuan/        (bản 5.7.0+ubuntu~.. mới)
-              # vì đường dẫn pool theo Source package, không theo tên binary.
-              # Dùng find theo đúng tên file.
-              if find pool -type f -name "$(basename "$deb")" -print -quit | grep -q .; then
-                echo "Bỏ qua: pool đã có $(basename "$deb") với nội dung khác, $codename giữ bản hiện tại."
-                skipped=$((skipped + 1))
-                continue
-              fi
-
-              echo "=== includedeb $codename <- $(basename "$deb") ==="
-              dpkg-deb -I "$deb" | head -5
-              if reprepro -V includedeb "$codename" "$deb"; then
-                included=$((included + 1))
-              else
-                echo "::error::includedeb thất bại: $pkg $ver cho $codename"
-                failed=$((failed + 1))
-              fi
-            done
-          done
-
-          echo "Tổng: $found file, thêm $included, bỏ qua $skipped, lỗi $failed."
-          if [[ "$found" -eq 0 ]]; then
-            echo "::error::Không tìm thấy .deb nào để publish."
-            exit 1
-          fi
-          if [[ "$failed" -gt 0 ]]; then
-            exit 1
-          fi
-          # Nếu không thêm được bản nào mới thì DỪNG tại đây, không chạy
-          # `reprepro update` (tầng Microsoft) và không commit.
-          #
-          # Lý do: `reprepro update` luôn làm đổi db/ (references, lastseen),
-          # nên job nào cũng sinh ra một commit rỗng nghĩa. Nhiều job như vậy
-          # chỉ tạo thêm commit "Auto-commit ..." không mang package nào, và
-          # mỗi lần push tranh nhau càng dễ dẫn tới rebase conflict trên file
-          # nhị phân. Đã thấy đúng chuyện này trên run 49979390712: 9/9 file
-          # bị bỏ qua nhưng job vẫn commit rồi rebase conflict.
-          if [[ "$included" -eq 0 ]]; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Không có bản mới nào được thêm — bỏ qua bước Microsoft update và commit."
-            exit 0
-          fi
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Pull Microsoft packages
-        if: steps.include.outputs.changed == 'true'
-        run: |
-          gpg --import keyrings/microsoft.asc || true
-          gpg --import keyrings/microsoft-2025.asc || true
-          reprepro --ignore=forbiddenchar --noskipold update || true
-          reprepro clearvanished
-          reprepro deleteunreferenced
-
-      - name: Commit and push (retry, fail loudly)
-        if: steps.include.outputs.changed == 'true'
+      # Gộp include + Microsoft update + commit/push vào MỘT bước có vòng lặp.
+      #
+      # Vì sao: job publish checkout theo SHA của trigger. Trong lúc nó chạy,
+      # main có thể nhận commit mới (job publish của module khác, hoặc commit
+      # sync/merge của người khác). Khi đó push bị từ chối, và code cũ thử
+      # `git rebase origin/main` — rebase LUÔN conflict vì `db/packages.db`,
+      # `db/checksums.db`, `dists/*/Packages.gz` là file nhị phân:
+      #   CONFLICT (content): Merge conflict in db/packages.db
+      #   CONFLICT (add/add): Merge conflict in pool/.../php8.5-...deb
+      #   ##[error]Rebase conflict — không tự giải quyết vì db/ là file nhị phân.
+      #   ##[error]Process completed with exit code 1.
+      # (run 50303342145 và 50304335712: php-sqlsrv, php-pdo_sqlsrv publish
+      #  fail). Hệ quả: .deb đã build nhưng KHÔNG vào index — mất package. Đã
+      # xác nhận: bookworm/trixie vẫn ở php8.4-sqlsrv 5.13.1 dù build 5.13.3.
+      #
+      # Vì vậy mỗi lần thử phải bắt đầu lại từ main mới nhất và chạy lại
+      # reprepro (idempotent: bản đã có thì bỏ qua) — không rebase file nhị phân.
+      # Với concurrency serialize ở trên, hai job publish không chạy song song;
+      # race chỉ còn với commit của người/agent khác, và vòng lặp xử lý nó.
+      - name: Include, commit and push (retry from fresh main)
         shell: bash
         env:
           GIT_COMMITTER_MESSAGE: ${{ inputs.message }}
         run: |
           set -euo pipefail
+          shopt -s nullglob
           git config user.name "diepxuan"
           git config user.email "ductn@diepxuan.com"
 
-          # `-A` chứ KHÔNG liệt kê từng thư mục: reprepro còn sửa những chỗ
-          # như `dists/<codename>/InRelease` khi export, và bỏ sót chúng làm
-          # `git rebase` sau đó chết với "You have unstaged changes".
-          git add -A
-          if git diff --cached --quiet; then
-            echo "Không có thay đổi để commit."
-            exit 0
-          fi
-          git commit -m "${GIT_COMMITTER_MESSAGE:-'Auto-commit add .deb files to APT repository'}"
+          found=0
+          skipped=0
+          failed=0
+          included=0
 
-          # Retry có kiểm soát. Khác bản cũ: KHÔNG có `|| true` ở cuối, nên
-          # push thất bại sẽ làm job đỏ thay vì im lặng mất package.
+          include_all() {
+            found=0
+            skipped=0
+            failed=0
+            included=0
+
+            # Mỗi artifact là một codename: incoming/deb-<module>-<codename>/
+            # Codename đọc từ tên artifact, nên không cần dò lại matrix.
+            #
+            # Vì sao phải bỏ qua "đã có cùng version": `workflow_dispatch`
+            # build toàn bộ package, kể cả những package không đổi. Rebuild
+            # sinh .deb mới (timestamp khác) nhưng cùng version, nên reprepro
+            # báo:
+            #   ERROR: '...' cannot be included as 'pool/...'
+            #   size expected: 1660, got: 1662
+            # Đó có phải lỗi? Không. Nhưng nếu để `set -e` chết ở file đầu
+            # tiên thì 9 distro còn lại không được publish. Vì vậy: version đã
+            # có thì bỏ qua (kèm ghi chú), lỗi thật mới dừng.
+            for dir in incoming/deb-*; do
+              codename="${dir##*-}"
+              for deb in "$dir"/*.deb; do
+                found=$((found + 1))
+                pkg=$(dpkg-deb -f "$deb" Package)
+                ver=$(dpkg-deb -f "$deb" Version)
+
+                # Đã có đúng (package, version) trong codename này?
+                if reprepro -b . ls "$pkg" 2>/dev/null |
+                     awk -v v="$ver" -v c="$codename" '$3==v && $5==c {found=1} END{exit !found}'; then
+                  echo "Bỏ qua: $pkg $ver đã có trong $codename."
+                  skipped=$((skipped + 1))
+                  continue
+                fi
+
+                # File pool cùng tên đã tồn tại với nội dung khác?
+                #
+                # Xảy ra khi package đã đổi sang version theo codename
+                # (5.7.0+ubuntu~22.04) nhưng artifact build ra vẫn là version
+                # cũ cố định (1:1.0.0+ppa~1) — đúng trường hợp ductn-ll.
+                # reprepro từ chối vì đường dẫn pool trùng tên mà byte khác:
+                #   size expected: 1456, got: 1300
+                # Bỏ qua được vì bản đúng đã có trong index.
+                # Không suy đoán đường dẫn pool: cùng một package có thể nằm ở
+                # hai thư mục khác nhau. Ví dụ ductn-ll xuất hiện cả ở
+                #   pool/main/d/ductn-ll/        (bản 1:1.0.0+ppa~1 cũ)
+                #   pool/main/d/diepxuan/        (bản 5.7.0+ubuntu~.. mới)
+                # vì đường dẫn pool theo Source package, không theo tên binary.
+                # Dùng find theo đúng tên file.
+                if find pool -type f -name "$(basename "$deb")" -print -quit | grep -q .; then
+                  echo "Bỏ qua: pool đã có $(basename "$deb") với nội dung khác, $codename giữ bản hiện tại."
+                  skipped=$((skipped + 1))
+                  continue
+                fi
+
+                echo "=== includedeb $codename <- $(basename "$deb") ==="
+                dpkg-deb -I "$deb" | head -5
+                if reprepro -V includedeb "$codename" "$deb"; then
+                  included=$((included + 1))
+                else
+                  echo "::error::includedeb thất bại: $pkg $ver cho $codename"
+                  failed=$((failed + 1))
+                fi
+              done
+            done
+
+            echo "Tổng: $found file, thêm $included, bỏ qua $skipped, lỗi $failed."
+            if [[ "$found" -eq 0 ]]; then
+              echo "::error::Không tìm thấy .deb nào để publish."
+              return 1
+            fi
+            if [[ "$failed" -gt 0 ]]; then
+              return 1
+            fi
+            return 0
+          }
+
           for attempt in 1 2 3 4 5 6; do
-            echo "--- push attempt $attempt ---"
+            echo "--- publish attempt $attempt ---"
+
+            # `incoming/` LÀ THƯ MỤC ĐƯỢC GIT THEO DÕI (138 file trong main), nên
+            # `git checkout -f` sẽ trả các .deb trùng tên về bản cũ và ta mất
+            # đúng bản vừa build. Phải cất artifact ra ngoài worktree trước.
+            _artifacts=$(mktemp -d)
+            cp -a incoming/. "$_artifacts"/ 2>/dev/null || true
+
+            # Bắt đầu lại từ main mới nhất: checkout -B để không mang theo
+            # commit cũ (nếu có) và để reprepro đọc db/ mới nhất.
+            git fetch origin main
+            git checkout -f -B main origin/main
+            git submodule update --init --recursive >/dev/null 2>&1 || true
+
+            # Trả artifact về (ghi đè bản cũ cùng tên nếu có).
+            mkdir -p incoming
+            cp -a "$_artifacts"/. incoming/
+            rm -rf "$_artifacts"
+
+            if ! include_all; then
+              git status --short | head -20 || true
+              exit 1
+            fi
+
+            # Nếu không thêm được bản nào mới thì DỪNG tại đây, không chạy
+            # `reprepro update` (tầng Microsoft) và không commit.
+            #
+            # Lý do: `reprepro update` luôn làm đổi db/ (references, lastseen),
+            # nên job nào cũng sinh ra một commit rỗng nghĩa. Nhiều job như
+            # vậy chỉ tạo thêm commit "Auto-commit ..." không mang package
+            # nào, và mỗi lần push tranh nhau càng dễ dẫn tới rebase conflict
+            # trên file nhị phân. Đã thấy đúng chuyện này trên run
+            # 49979390712: 9/9 file bị bỏ qua nhưng job vẫn commit rồi rebase
+            # conflict.
+            if [[ "$included" -eq 0 ]]; then
+              echo "Không có bản mới nào được thêm — bỏ qua bước Microsoft update và commit."
+              exit 0
+            fi
+
+            # Pull Microsoft packages
+            gpg --import keyrings/microsoft.asc || true
+            gpg --import keyrings/microsoft-2025.asc || true
+            reprepro --ignore=forbiddenchar --noskipold update || true
+            reprepro clearvanished
+            reprepro deleteunreferenced
+
+            # `-A` chứ KHÔNG liệt kê từng thư mục: reprepro còn sửa những chỗ
+            # như `dists/<codename>/InRelease` khi export.
+            git add -A
+            if git diff --cached --quiet; then
+              echo "Không có thay đổi để commit."
+              exit 0
+            fi
+            git commit -m "${GIT_COMMITTER_MESSAGE:-'Auto-commit add .deb files to APT repository'}"
+
+            # push thất bại sẽ làm job đỏ thay vì im lặng mất package; lần sau
+            # làm lại từ main mới nhất (không rebase file nhị phân).
             if git push; then
               echo "Push thành công."
               exit 0
             fi
-
-            echo "Push bị từ chối; đồng bộ với remote rồi thử lại."
-            git fetch origin main
-
-            # Dọn mọi thay đổi chưa stage trước khi rebase — nếu không rebase
-            # từ chối chạy. Chúng vô nghĩa ở đây vì commit đã tạo xong.
-            git reset --hard HEAD
-
-            if ! git rebase origin/main; then
-              echo "::error::Rebase conflict — không tự giải quyết vì db/ là file nhị phân."
-              git rebase --abort || true
-              exit 1
-            fi
+            echo "Push bị từ chối; lần sau sẽ làm lại từ main mới nhất."
             sleep $((attempt * 5))
           done
 
-          echo "::error::Push thất bại sau 5 lần thử."
+          echo "::error::Push thất bại sau 6 lần thử."
           exit 1
