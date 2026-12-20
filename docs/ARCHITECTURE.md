@@ -162,7 +162,7 @@ diepxuan/ppa
 
 | Action | Input | Tác dụng phụ | Dùng bởi |
 |---|---|---|---|
-| `gpg-setup` | `gpg_key`, `gpg_key_id`, `committer_email`, `committer_name` | Import key, **gia hạn key vĩnh viễn** (`expire 0`), trust 5, ghi `key.gpg`, set `git config --global` | 10 repo |
+| `gpg-setup` | `gpg_key`, `gpg_key_id`, `committer_email`, `committer_name` | Import key, **gia hạn key vĩnh viễn** (`expire 0`) tại mốc binding cố định, trust 5, set `git config --global` | 10 repo |
 | `ssh-setup` | `ssh_key_id` | Ghi `~/.ssh`, `chmod`, `ssh-add` | 9 repo |
 
 Cả hai ghi `--global`, nên thứ tự step có ý nghĩa: `ssh-setup` phải chạy
