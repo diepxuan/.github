@@ -464,9 +464,20 @@ jobs:
               exit 0
             fi
 
-            # Pull Microsoft packages
-            gpg --import keyrings/microsoft.asc || true
-            gpg --import keyrings/microsoft-2025.asc || true
+            # Pull Microsoft packages.
+            #
+            # reprepro không có option chọn keyring theo distribution: nó dùng
+            # TOÀN BỘ key trong GNUPGHOME (từ gpg --import) để verify Release
+            # của upstream (conf/updates: VerifyRelease) và dùng secret key
+            # trong GNUPGHOME để ký Release/InRelease (conf/distributions:
+            # SignWith). Vì vậy keyring Microsoft phải nằm trong cùng
+            # GNUPGHOME với secret key PPA — gpg-setup đã import secret key
+            # vào ~/.gnupg, nên import Microsoft vào đó là đủ.
+            #
+            # Key ở keyrings/microsoft*.asc (đúng signer mà Microsoft dùng),
+            # không dùng .gpg cũ để tránh trùng lặp.
+            gpg --batch --import keyrings/microsoft.asc || true
+            gpg --batch --import keyrings/microsoft-2025.asc || true
             reprepro --ignore=forbiddenchar --noskipold update || true
             reprepro clearvanished
             reprepro deleteunreferenced
@@ -475,11 +486,12 @@ jobs:
             # như `dists/<codename>/InRelease` khi export.
             git add -A
 
-            # KHÔNG commit key.gpg: action gpg-setup xuất lại key mỗi lần chạy,
-            # và nếu binding signature của secret key đổi thì key công khai
-            # cũng đổi theo — rồi InRelease ký trước mốc đó bị sqv (Debian 13)
-            # từ chối ("No binding signature at time ..."). Key công khai phải
-            # là artifact cố định, chỉ đổi khi có chủ đích (workflow gpgsetup).
+            # Key công khai là artifact cố định, sở hữu bởi:
+            #   - key.gpg trong diepxuan/ppa (publish cho client/install.sh)
+            #   - package diepxuan-archive-keyring (keyring trong .deb)
+            # gpg-setup đã ngừng export key.gpg; reset thêm ở đây như lớp bảo
+            # hiểm để không job nào vô tình commit key công khai đã đổi
+            # binding (sqv Debian 13 từ chối InRelease ký trước binding mới).
             git reset -q -- key.gpg keyrings/diepxuan.gpg 2>/dev/null || true
 
             if git diff --cached --quiet; then
